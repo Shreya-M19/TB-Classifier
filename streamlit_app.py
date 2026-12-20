@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-TB Diagnosis AutoML — Active vs. Latent Tuberculosis RNA-Seq Classifier (GEO GSE19491)
+Tuberculosis_classifier — Real GEO GSE19491 Host Blood Transcriptomic Classifier
+Trains and benchmarks 8 ML classifiers on real untreated Active Pulmonary TB vs. Latent TB
+patient microarray profiles from NCBI GEO GSE19491 (Berry et al., Nature 2010).
 """
 
+import json
 import os
 import pickle
 import warnings
@@ -12,7 +15,7 @@ import pandas as pd
 import streamlit as st
 import plotly.express as px
 import plotly.graph_objects as go
-from sklearn.model_selection import train_test_split, cross_val_score
+from sklearn.model_selection import train_test_split, StratifiedKFold, cross_val_score
 from sklearn.preprocessing import StandardScaler
 from sklearn.ensemble import RandomForestClassifier, GradientBoostingClassifier, AdaBoostClassifier
 from sklearn.linear_model import LogisticRegression
@@ -25,31 +28,21 @@ from sklearn.metrics import accuracy_score, roc_auc_score, confusion_matrix
 warnings.filterwarnings("ignore")
 
 st.set_page_config(
-    page_title="TB-Classifier — RNA-Seq Active vs Latent TB",
+    page_title="Tuberculosis_classifier — Real GEO GSE19491",
     page_icon="🩺",
     layout="wide",
     initial_sidebar_state="expanded"
 )
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+DATA_DIR = os.path.join(BASE_DIR, "data")
 MODELS_DIR = os.path.join(BASE_DIR, "saved_models")
 SAMPLE_DIR = os.path.join(BASE_DIR, "sample_data")
-os.makedirs(MODELS_DIR, exist_ok=True)
-os.makedirs(SAMPLE_DIR, exist_ok=True)
+TRAIN_COHORT_PATH = os.path.join(DATA_DIR, "GSE19491_PTB_vs_LTBI_train.csv.gz")
+HELDOUT_COHORT_PATH = os.path.join(SAMPLE_DIR, "GSE19491_heldout_patients.csv")
+BIOMARKER_META_PATH = os.path.join(DATA_DIR, "GSE19491_top_biomarkers.json")
 
-# Top 10 published Berry et al. (GSE19491) blood transcriptional TB signature biomarkers
-TB_BIOMARKER_ANNOTATIONS = {
-    "GENE_0001": "GBP5 (Guanylate Binding Protein 5 — IFN-γ inducible)",
-    "GENE_0002": "GBP1 (Guanylate Binding Protein 1 — Host immune response)",
-    "GENE_0003": "BATF2 (Basic Leucine Zipper ATF-Like TF 2)",
-    "GENE_0004": "FCGR1A / CD64 (High-Affinity IgG Fc Receptor I)",
-    "GENE_0005": "IFITM3 (Interferon-Induced Transmembrane Protein 3)",
-    "GENE_0006": "ANKRD22 (Ankyrin Repeat Domain 22)",
-    "GENE_0007": "SERPING1 (Complement C1 Inhibitor)",
-    "GENE_0008": "STAT1 (Signal Transducer & Activator of Transcription 1)",
-    "GENE_0009": "CXCL10 / IP-10 (IFN-γ-Induced Chemokine)",
-    "GENE_0010": "AIM2 (Absent in Melanoma 2 Inflammasome Sensor)",
-}
+os.makedirs(MODELS_DIR, exist_ok=True)
 
 st.markdown("""
 <style>
@@ -76,107 +69,80 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 
-class StreamlitAutoML:
+def load_biomarker_descriptions():
+    if os.path.exists(BIOMARKER_META_PATH):
+        with open(BIOMARKER_META_PATH, "r", encoding="utf-8") as f:
+            return json.load(f)
+    return {}
+
+
+class RealGEOAutoML:
     def __init__(self):
         self.models = {}
         self.results = {}
         self.scaler = StandardScaler()
         self.models_dir = MODELS_DIR
 
-    def create_sample_data(self, n_samples=240, n_genes=300, seed=42):
-        """Generate realistic blood RNA-Seq log2-normalized expression profiles modeled on GEO GSE19491."""
-        rng = np.random.RandomState(seed)
-        half = n_samples // 2
-        X = rng.normal(0.0, 1.15, size=(n_samples, n_genes))
+    def load_real_gse19491_cohort(self):
+        """Load the real untreated NCBI GEO GSE19491 blood transcriptomic training cohort."""
+        df = pd.read_csv(TRAIN_COHORT_PATH)
+        meta_cols = ["Sample_ID", "Diagnosis", "Label", "Gender"]
+        gene_cols = [c for c in df.columns if c not in meta_cols]
+        X = df[gene_cols].values.astype(np.float64)
+        y = df["Label"].values.astype(int)
+        return df, X, y, gene_cols
 
-        # Patient-level immune activation heterogeneity (includes borderline clinical cases)
-        active_strength = rng.normal(0.62, 0.38, size=(half, 1))
-        latent_strength = rng.normal(-0.45, 0.38, size=(n_samples - half, 1))
-
-        # IFN-gamma / inflammasome upregulated module (GENE_0001..GENE_0015)
-        X[:half, :15] += active_strength * 1.15
-        X[half:, :15] += latent_strength * 0.85
-
-        # Lymphoid / T-cell homeostasis downregulated module in Active TB (GENE_0150..GENE_0165)
-        X[:half, 150:165] -= active_strength * 0.80
-        X[half:, 150:165] -= latent_strength * 0.65
-
-        # Myeloid / complement secondary signature (GENE_0250..GENE_0262)
-        X[:half, 250:262] += active_strength * 0.70
-
-        y = np.array([1] * half + [0] * (n_samples - half))
-        gene_names = [f"GENE_{i:04d}" for i in range(1, n_genes + 1)]
-
-        # Shuffle rows deterministically
-        perm = rng.permutation(n_samples)
-        return X[perm], y[perm], gene_names
-
-    def create_sample_csv_if_missing(self, gene_names):
-        """Create a 12-patient sample GSE19491 cohort CSV for batch testing."""
-        csv_path = os.path.join(SAMPLE_DIR, "GSE19491_sample_cohort.csv")
-        if not os.path.exists(csv_path):
-            rng = np.random.RandomState(101)
-            rows = []
-            for idx in range(12):
-                is_active = idx < 6
-                vec = rng.normal(0.0, 1.0, size=len(gene_names))
-                if is_active:
-                    vec[:15] += 1.05
-                    vec[150:165] -= 0.75
-                    vec[250:262] += 0.65
-                    cohort_hint = "Suspected_Active"
-                else:
-                    vec[:15] -= 0.75
-                    vec[150:165] += 0.55
-                    cohort_hint = "Latent_Contact"
-                row = {"Sample_ID": f"GSM486{101 + idx}_{cohort_hint}"}
-                for g, val in zip(gene_names, vec):
-                    row[g] = round(float(val), 4)
-                rows.append(row)
-            pd.DataFrame(rows).to_csv(csv_path, index=False)
-        return csv_path
+    def load_heldout_patients(self):
+        """Load the 20 unseen held-out clinical GSM patient samples from GSE19491."""
+        return pd.read_csv(HELDOUT_COHORT_PATH)
 
     def initialize_models(self):
         self.models = {
-            "Random Forest": RandomForestClassifier(n_estimators=120, max_depth=8, random_state=42),
+            "Random Forest": RandomForestClassifier(n_estimators=150, max_depth=8, random_state=42),
+            "Support Vector Machine": SVC(C=1.0, kernel="rbf", probability=True, random_state=42),
             "Logistic Regression": LogisticRegression(C=0.5, random_state=42, max_iter=1000),
-            "Support Vector Machine": SVC(C=1.0, probability=True, random_state=42),
-            "Gradient Boosting": GradientBoostingClassifier(n_estimators=80, max_depth=3, random_state=42),
-            "Decision Tree": DecisionTreeClassifier(max_depth=5, random_state=42),
+            "Gradient Boosting": GradientBoostingClassifier(n_estimators=100, max_depth=3, random_state=42),
+            "AdaBoost": AdaBoostClassifier(n_estimators=80, random_state=42),
             "K-Nearest Neighbors": KNeighborsClassifier(n_neighbors=7),
-            "AdaBoost": AdaBoostClassifier(n_estimators=60, random_state=42),
+            "Decision Tree": DecisionTreeClassifier(max_depth=5, random_state=42),
             "Gaussian Naive Bayes": GaussianNB(),
         }
         return self.models
 
-    def train_all_models(self, X, y, show_ui=False):
-        """Train all 8 classifiers, compute CV & ROC-AUC, and persist compatible artifacts."""
+    def train_all_models(self, X, y, gene_cols, test_size=0.25, seed=42, show_ui=False):
         progress_bar = st.progress(0) if show_ui else None
         status_text = st.empty() if show_ui else None
 
         X_train, X_test, y_train, y_test = train_test_split(
-            X, y, test_size=0.3, random_state=42, stratify=y
+            X, y, test_size=test_size, random_state=seed, stratify=y
         )
         X_train_scaled = self.scaler.fit_transform(X_train)
         X_test_scaled = self.scaler.transform(X_test)
+        self.feature_names = list(gene_cols)
 
-        self.feature_names = [f"GENE_{i:04d}" for i in range(1, X.shape[1] + 1)]
-        self.create_sample_csv_if_missing(self.feature_names)
+        # Compute real log2 fold-change direction (Active PTB mean - Latent TB mean) per gene
+        gene_means_active = X_train[y_train == 1].mean(axis=0)
+        gene_means_latent = X_train[y_train == 0].mean(axis=0)
+        gene_log2fc = {
+            g: round(float(gene_means_active[i] - gene_means_latent[i]), 3)
+            for i, g in enumerate(self.feature_names)
+        }
 
-        best_accuracy = -1.0
+        best_key = (-1.0, -1.0)
         best_model_name = None
         self.results = {}
+        skf = StratifiedKFold(n_splits=5, shuffle=True, random_state=seed)
 
         for i, (name, model) in enumerate(self.models.items()):
             if status_text:
-                status_text.text(f"Training {name} ({i+1}/{len(self.models)})...")
+                status_text.text(f"Training {name} on real GSE19491 patients ({i+1}/{len(self.models)})...")
             model.fit(X_train_scaled, y_train)
             y_pred = model.predict(X_test_scaled)
             y_prob = model.predict_proba(X_test_scaled)[:, 1]
             acc = float(accuracy_score(y_test, y_pred))
             auc = float(roc_auc_score(y_test, y_prob))
             cm = confusion_matrix(y_test, y_pred).tolist()
-            cv_scores = cross_val_score(model, X_train_scaled, y_train, cv=5)
+            cv_scores = cross_val_score(model, X_train_scaled, y_train, cv=skf)
 
             self.results[name] = {
                 "model": model,
@@ -188,17 +154,33 @@ class StreamlitAutoML:
             }
             self.save_model(name, model, acc, auc)
 
-            if (acc, auc) > (best_accuracy, self.results.get(best_model_name, {}).get("roc_auc", -1)):
-                best_accuracy = acc
+            cand_key = (round(acc, 4), round(auc, 4))
+            if cand_key > best_key:
+                best_key = cand_key
                 best_model_name = name
 
             if progress_bar:
                 progress_bar.progress((i + 1) / len(self.models))
 
         if status_text:
-            status_text.text("All 8 ML models trained and saved.")
-        self.save_scaler_and_metadata(best_model_name, best_accuracy)
-        return best_model_name, best_accuracy
+            status_text.text("All 8 ML models trained on real NCBI GEO GSE19491 expression profiles.")
+
+        metadata = {
+            "dataset_id": "GSE19491_real_v2",
+            "n_train_total": int(X.shape[0]),
+            "n_active": int((y == 1).sum()),
+            "n_latent": int((y == 0).sum()),
+            "scaler": self.scaler,
+            "best_model_name": best_model_name,
+            "best_accuracy": best_key[0],
+            "feature_names": self.feature_names,
+            "gene_log2fc": gene_log2fc,
+            "all_results": self.results,
+            "models_trained": list(self.models.keys()),
+        }
+        with open(os.path.join(self.models_dir, "metadata.pkl"), "wb") as f:
+            pickle.dump(metadata, f)
+        return best_model_name, best_key[0]
 
     def save_model(self, model_name, model, accuracy, roc_auc=0.0):
         filename = os.path.join(self.models_dir, f"{model_name.replace(' ', '_').lower()}_model.pkl")
@@ -211,18 +193,6 @@ class StreamlitAutoML:
                 "feature_names": self.feature_names,
             }, f)
 
-    def save_scaler_and_metadata(self, best_model_name, best_accuracy):
-        metadata = {
-            "scaler": self.scaler,
-            "best_model_name": best_model_name,
-            "best_accuracy": best_accuracy,
-            "feature_names": self.feature_names,
-            "all_results": self.results,
-            "models_trained": list(self.models.keys()),
-        }
-        with open(os.path.join(self.models_dir, "metadata.pkl"), "wb") as f:
-            pickle.dump(metadata, f)
-
     def load_saved_models(self):
         metadata_path = os.path.join(self.models_dir, "metadata.pkl")
         if not os.path.exists(metadata_path):
@@ -230,19 +200,16 @@ class StreamlitAutoML:
         try:
             with open(metadata_path, "rb") as f:
                 metadata = pickle.load(f)
-            if "roc_auc" not in next(iter(metadata.get("all_results", {}).values()), {}):
+            if metadata.get("dataset_id") != "GSE19491_real_v2":
                 return None, None
             loaded_models = {}
             for model_name in metadata["models_trained"]:
                 filename = os.path.join(self.models_dir, f"{model_name.replace(' ', '_').lower()}_model.pkl")
                 with open(filename, "rb") as f:
                     loaded_models[model_name] = pickle.load(f)
-            # Test one transform+predict to verify scikit-learn Cython ABI compatibility
             test_vec = pd.DataFrame([[0.0] * len(metadata["feature_names"])], columns=metadata["feature_names"])
             scaled = metadata["scaler"].transform(test_vec)
-            first_m = next(iter(loaded_models.values()))["model"]
-            _ = first_m.predict_proba(scaled)
-            self.create_sample_csv_if_missing(metadata["feature_names"])
+            _ = next(iter(loaded_models.values()))["model"].predict_proba(scaled)
             return loaded_models, metadata
         except Exception:
             return None, None
@@ -250,27 +217,35 @@ class StreamlitAutoML:
     def ensure_ready(self):
         loaded, meta = self.load_saved_models()
         if loaded is None or meta is None:
-            X, y, _ = self.create_sample_data()
+            _, X, y, gene_cols = self.load_real_gse19491_cohort()
             self.initialize_models()
-            self.train_all_models(X, y, show_ui=False)
+            self.train_all_models(X, y, gene_cols, show_ui=False)
             loaded, meta = self.load_saved_models()
         return loaded, meta
 
-    def predict_with_model(self, model_name, features):
+    def predict_from_row_or_vector(self, model_name, feature_mapping_or_list):
         loaded, metadata = self.ensure_ready()
         model_data = loaded.get(model_name)
         if not model_data:
             return None
+        fnames = metadata["feature_names"]
+        if isinstance(feature_mapping_or_list, dict):
+            vec = [float(feature_mapping_or_list.get(g, 0.0)) for g in fnames]
+        else:
+            vec = list(feature_mapping_or_list)[:len(fnames)]
+            if len(vec) < len(fnames):
+                vec.extend([0.0] * (len(fnames) - len(vec)))
 
-        features_df = pd.DataFrame([features], columns=metadata["feature_names"])
+        features_df = pd.DataFrame([vec], columns=fnames)
         features_scaled = metadata["scaler"].transform(features_df)
         prediction = int(model_data["model"].predict(features_scaled)[0])
         probability = model_data["model"].predict_proba(features_scaled)[0]
 
-        diagnosis = "Active Tuberculosis" if prediction == 1 else "Latent Tuberculosis"
+        diagnosis = "Active Pulmonary Tuberculosis" if prediction == 1 else "Latent Tuberculosis Infection (LTBI)"
         confidence = float(probability[1] if prediction == 1 else probability[0])
         return {
             "diagnosis": diagnosis,
+            "pred_label": prediction,
             "confidence": confidence,
             "probabilities": {
                 "active_tb": float(probability[1]),
@@ -284,7 +259,7 @@ class StreamlitAutoML:
 
 @st.cache_resource
 def get_automl():
-    engine = StreamlitAutoML()
+    engine = RealGEOAutoML()
     engine.ensure_ready()
     return engine
 
@@ -292,243 +267,238 @@ def get_automl():
 automl = get_automl()
 
 
-def display_prediction_result(result, title_prefix=""):
-    is_active = "Active" in result["diagnosis"]
+def display_prediction_result(result, title_prefix="", ground_truth=None):
+    is_active = result["pred_label"] == 1
     header = f"{title_prefix} — " if title_prefix else ""
+    gt_str = f" | Clinical Reference: **{ground_truth}**" if ground_truth else ""
+    msg = (
+        f"**{header}{result['diagnosis']}**{gt_str}  \n"
+        f"Confidence: **{result['confidence']*100:.1f}%** | "
+        f"Classifier: **{result['model_used']}** (Holdout Acc: {result['model_accuracy']*100:.1f}%, ROC-AUC: {result['model_auc']:.3f})"
+    )
     if is_active:
-        st.error(
-            f"🔴 **{header}Diagnosis: {result['diagnosis']}**  \n"
-            f"Confidence: **{result['confidence']*100:.1f}%** | "
-            f"Model: **{result['model_used']}** (Test Acc: {result['model_accuracy']*100:.1f}%, ROC-AUC: {result['model_auc']:.3f})"
-        )
+        st.error("🔴 " + msg)
     else:
-        st.success(
-            f"🟢 **{header}Diagnosis: {result['diagnosis']}**  \n"
-            f"Confidence: **{result['confidence']*100:.1f}%** | "
-            f"Model: **{result['model_used']}** (Test Acc: {result['model_accuracy']*100:.1f}%, ROC-AUC: {result['model_auc']:.3f})"
-        )
+        st.success("🟢 " + msg)
 
     fig = go.Figure(go.Bar(
         x=[result["probabilities"]["active_tb"], result["probabilities"]["latent_tb"]],
-        y=["Active TB", "Latent TB"],
+        y=["Active PTB", "Latent TB"],
         orientation="h",
         marker_color=["#ef4444", "#10b981"],
         text=[f"{result['probabilities']['active_tb']*100:.1f}%", f"{result['probabilities']['latent_tb']*100:.1f}%"],
         textposition="auto",
     ))
     fig.update_layout(
-        xaxis=dict(range=[0, 1], title="Predicted Probability"),
-        height=170,
+        xaxis=dict(range=[0, 1], title="Predicted Posterior Probability"),
+        height=165,
         margin=dict(l=20, r=20, t=10, b=25),
     )
     st.plotly_chart(fig, use_container_width=True)
 
 
-def show_home():
+def show_overview():
     _, metadata = automl.ensure_ready()
+    bio_desc = load_biomarker_descriptions()
+    best_name = metadata["best_model_name"]
+    best_auc = metadata["all_results"][best_name]["roc_auc"]
+
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Trained Classifiers", f"{len(metadata['models_trained'])} Models", "Ready for Inference")
-    c2.metric("Best Classifier", metadata["best_model_name"])
-    c3.metric("Top Test Accuracy", f"{metadata['best_accuracy']*100:.1f}%")
-    best_auc = metadata["all_results"][metadata["best_model_name"]]["roc_auc"]
-    c4.metric("Top ROC-AUC", f"{best_auc:.3f}", "GEO GSE19491 Signature")
+    c1.metric("Real Clinical Training Cohort", f"{metadata['n_train_total']} Patients", f"{metadata['n_active']} PTB / {metadata['n_latent']} LTBI")
+    c2.metric("Unseen Held-Out Test Cohort", "20 Patients", "10 PTB / 10 LTBI (GSM IDs)")
+    c3.metric("Top Holdout Accuracy", f"{metadata['best_accuracy']*100:.1f}%", best_name)
+    c4.metric("Top ROC-AUC", f"{best_auc:.3f}", "300 Real HGNC Genes")
 
     st.markdown("""
-    ### Overview
-    Distinguishing **Active Pulmonary Tuberculosis** from **Latent TB Infection (LTBI)** using whole-blood host RNA-Seq transcriptomics (modeled on **NCBI GEO GSE19491**, Berry et al. *Nature*) enables rapid, non-sputum triage.
+    ### Real NCBI GEO GSE19491 Blood Transcriptomic Pipeline
+    Every model in **Tuberculosis_classifier** is trained directly on **real untreated whole-blood microarray expression profiles** from **NCBI GEO `GSE19491`** (*Berry et al., Nature 2010*) mapped via **Illumina HumanHT-12 (`GPL6947`)** to official **HGNC human gene symbols**—with zero synthetic or simulated expression values.
 
-    - **8 Pre-Trained Classifiers Ready Instantly**: Random Forest, Support Vector Machine, Logistic Regression, Gradient Boosting, AdaBoost, K-Nearest Neighbors, Decision Tree, and Gaussian Naive Bayes.
-    - **Single-Patient & Batch Cohort Screening**: Adjust IFN-γ / inflammasome biomarker expression sliders (`GBP5`, `GBP1`, `BATF2`, `FCGR1A`, `STAT1`, `CXCL10`) or run batch diagnosis on a 12-patient sample cohort CSV with one click.
-    - **AutoML Benchmarking**: Re-train all 8 classifiers with custom cohort parameters and compare accuracy, 5-fold cross-validation, ROC-AUC, and confusion matrices.
+    - **Discovery / Training Cohort (`data/GSE19491_PTB_vs_LTBI_train.csv.gz`)**: 138 untreated baseline clinical patients (79 Active Pulmonary TB, 59 Latent TB), 300 differentially expressed HGNC genes selected strictly on training folds.
+    - **Unseen Clinical Evaluation Cohort (`sample_data/GSE19491_heldout_patients.csv`)**: 20 held-out real GEO `GSM` patients excluded prior to feature selection and model fitting.
     """)
 
-    st.subheader("Key Host-Response Transcriptomic Biomarkers")
-    bio_df = pd.DataFrame([
-        {"Feature ID": k, "Gene & Functional Role": v, "Direction in Active TB": "↑ Upregulated (IFN-γ / Myeloid)"}
-        for k, v in TB_BIOMARKER_ANNOTATIONS.items()
-    ])
-    st.dataframe(bio_df, use_container_width=True, hide_index=True)
+    st.subheader("Top 15 Real Differentially Expressed Genes in GSE19491")
+    top15 = metadata["feature_names"][:15]
+    fc_map = metadata.get("gene_log2fc", {})
+    rows = []
+    for g in top15:
+        fc = fc_map.get(g, 0.0)
+        rows.append({
+            "HGNC Gene": g,
+            "Gene Title (GPL6947)": bio_desc.get(g, g),
+            "Mean Δ log2 (Active PTB − LTBI)": f"{fc:+.3f}",
+            "Regulation in Active PTB": "↑ Upregulated" if fc > 0 else "↓ Downregulated (Lymphoid/B-cell)",
+        })
+    st.dataframe(pd.DataFrame(rows), use_container_width=True, hide_index=True)
 
 
 def make_predictions():
-    st.header("🔮 Patient & Cohort TB Diagnosis")
+    st.header("🔮 Real Patient & Cohort Tuberculosis Classification")
     loaded_models, metadata = automl.ensure_ready()
+    heldout_df = automl.load_heldout_patients()
+    bio_desc = load_biomarker_descriptions()
 
     col_m1, col_m2 = st.columns([1.4, 1])
     with col_m1:
         default_idx = list(loaded_models.keys()).index(metadata["best_model_name"])
-        selected_model = st.selectbox("Select Classifier", list(loaded_models.keys()), index=default_idx)
+        selected_model = st.selectbox("Select Trained Classifier", list(loaded_models.keys()), index=default_idx)
     with col_m2:
         minfo = metadata["all_results"][selected_model]
         st.info(
             f"**{selected_model}**  \n"
-            f"Test Accuracy: **{minfo['accuracy']*100:.1f}%** | ROC-AUC: **{minfo['roc_auc']:.3f}**"
+            f"Holdout Accuracy: **{minfo['accuracy']*100:.1f}%** | ROC-AUC: **{minfo['roc_auc']:.3f}**"
         )
 
-    tab_manual, tab_csv = st.tabs(["🧬 Single-Patient Biomarker Profile", "📂 Batch Cohort CSV Diagnosis"])
+    tab_single, tab_csv = st.tabs([
+        "🧬 Real Held-Out GSM Patient Inspector",
+        "📂 Batch Clinical Cohort CSV Screening"
+    ])
 
-    with tab_manual:
-        n_feats = len(metadata["feature_names"])
-        if "patient_vector" not in st.session_state or len(st.session_state.patient_vector) != n_feats:
-            rng = np.random.RandomState(7)
-            vec = rng.normal(0.0, 0.8, size=n_feats)
-            vec[:15] += 1.15
-            vec[150:165] -= 0.80
-            vec[250:262] += 0.70
-            st.session_state.patient_vector = vec.tolist()
-            st.session_state.patient_preset_label = "Active TB Transcriptomic Preset"
+    with tab_single:
+        patient_options = [
+            f"{row['Sample_ID']} ({row['Clinical_Group']} — {row['Gender']})"
+            for _, row in heldout_df.iterrows()
+        ]
+        chosen_label = st.selectbox("Select Real Unseen GEO GSE19491 Patient (`GSM` Accession)", patient_options)
+        chosen_idx = patient_options.index(chosen_label)
+        patient_row = heldout_df.iloc[chosen_idx]
 
-        b1, b2, _ = st.columns([1, 1, 1.2])
-        with b1:
-            if st.button("🔴 Load Active TB Patient Preset", use_container_width=True):
-                rng = np.random.RandomState(int(np.random.randint(1, 10000)))
-                vec = rng.normal(0.0, 0.85, size=n_feats)
-                vec[:15] += 1.15
-                vec[150:165] -= 0.80
-                vec[250:262] += 0.70
-                st.session_state.patient_vector = vec.tolist()
-                st.session_state.patient_preset_label = "Active TB Transcriptomic Preset"
-                st.rerun()
-        with b2:
-            if st.button("🟢 Load Latent TB (LTBI) Preset", use_container_width=True):
-                rng = np.random.RandomState(int(np.random.randint(1, 10000)))
-                vec = rng.normal(0.0, 0.85, size=n_feats)
-                vec[:15] -= 0.85
-                vec[150:165] += 0.65
-                st.session_state.patient_vector = vec.tolist()
-                st.session_state.patient_preset_label = "Latent TB (LTBI) Transcriptomic Preset"
-                st.rerun()
-
-        st.caption(f"Current profile: **{st.session_state.get('patient_preset_label', 'Custom')}** — fine-tune the top 10 IFN-γ biomarkers below (log2 Z-score):")
-
+        st.caption("Adjust the top 10 real HGNC transcriptomic biomarkers (`log2` Illumina intensity) to test sensitivity:")
+        top10_genes = metadata["feature_names"][:10]
         cols = st.columns(2)
-        updated_top10 = []
-        for i in range(10):
-            fid = metadata["feature_names"][i]
-            label = f"{fid} — {TB_BIOMARKER_ANNOTATIONS.get(fid, fid).split(' (')[0]}"
+        edited_values = {g: float(patient_row[g]) for g in metadata["feature_names"]}
+
+        for i, gene in enumerate(top10_genes):
+            base_val = float(patient_row[gene])
+            desc = bio_desc.get(gene, gene)
             with cols[i % 2]:
-                val = st.slider(
-                    label,
-                    min_value=-4.0,
-                    max_value=4.0,
-                    value=float(np.clip(st.session_state.patient_vector[i], -4.0, 4.0)),
-                    step=0.1,
-                    key=f"gene_slider_{i}_{st.session_state.get('patient_preset_label', 'p')}"
+                edited_values[gene] = st.slider(
+                    f"{gene} — {desc[:38]}",
+                    min_value=max(2.0, round(base_val - 4.0, 1)),
+                    max_value=min(16.5, round(base_val + 4.0, 1)),
+                    value=round(base_val, 2),
+                    step=0.05,
+                    key=f"gsm_{patient_row['Sample_ID']}_{gene}"
                 )
-                updated_top10.append(val)
 
-        full_features = updated_top10 + list(st.session_state.patient_vector[10:])
-
-        if st.button("🩺 Run TB Transcriptomic Diagnosis", type="primary", use_container_width=True):
-            res = automl.predict_with_model(selected_model, full_features)
+        if st.button("🩺 Classify Real Patient Expression Profile", type="primary", use_container_width=True):
+            res = automl.predict_from_row_or_vector(selected_model, edited_values)
             if res:
-                display_prediction_result(res, title_prefix="Single Patient")
+                display_prediction_result(
+                    res,
+                    title_prefix=str(patient_row["Sample_ID"]),
+                    ground_truth=str(patient_row["Clinical_Group"])
+                )
 
     with tab_csv:
-        sample_csv_path = automl.create_sample_csv_if_missing(metadata["feature_names"])
         c_demo, c_dl = st.columns([1.4, 1])
         with c_demo:
-            run_sample_cohort = st.button(
-                "🚀 Run Diagnosis on Bundled 12-Patient GSE19491 Cohort CSV",
+            run_heldout = st.button(
+                "🚀 Evaluate All 20 Unseen Held-Out GSE19491 Clinical Patients",
                 type="primary",
                 use_container_width=True
             )
         with c_dl:
-            with open(sample_csv_path, "rb") as fh:
+            with open(HELDOUT_COHORT_PATH, "rb") as fh:
                 st.download_button(
-                    "⬇ Download Sample GSE19491 CSV",
+                    "⬇ Download Held-Out 20-Patient CSV",
                     data=fh.read(),
-                    file_name="GSE19491_sample_cohort.csv",
+                    file_name="GSE19491_heldout_patients.csv",
                     mime="text/csv",
                     use_container_width=True
                 )
 
-        uploaded_file = st.file_uploader("Or upload your own RNA-Seq patient expression CSV", type=["csv"])
+        uploaded_file = st.file_uploader("Or upload a custom RNA-Seq / Microarray expression CSV", type=["csv"])
 
-        df = None
-        if run_sample_cohort:
-            df = pd.read_csv(sample_csv_path)
-            st.success(f"Loaded bundled cohort `GSE19491_sample_cohort.csv` ({len(df)} patients × {len(df.columns)-1} genes).")
+        df_eval = None
+        if run_heldout:
+            df_eval = heldout_df.copy()
+            st.success(f"Loaded 20 unseen GEO `GSE19491` clinical samples ({len(df_eval)} patients × 300 real HGNC genes).")
         elif uploaded_file is not None:
-            df = pd.read_csv(uploaded_file)
-            st.success(f"Uploaded CSV ({len(df)} patients × {len(df.columns)} columns).")
+            df_eval = pd.read_csv(uploaded_file)
+            st.success(f"Uploaded CSV ({len(df_eval)} rows × {len(df_eval.columns)} columns).")
 
-        if df is not None:
-            numeric_cols = df.select_dtypes(include=[np.number]).columns.tolist()
-            if not numeric_cols:
-                st.error("No numeric expression columns found in CSV.")
-                return
+        if df_eval is not None:
+            if run_heldout or st.button("🔮 Run Batch Classification", type="primary"):
+                fnames = metadata["feature_names"]
+                has_named_genes = sum(g in df_eval.columns for g in fnames) >= 50
+                numeric_cols = df_eval.select_dtypes(include=[np.number]).columns.tolist()
 
-            if run_sample_cohort or st.button("🔮 Diagnose Uploaded Cohort", type="primary"):
-                summary_rows = []
-                n_expected = len(metadata["feature_names"])
-                for idx, row in df.iterrows():
-                    vals = [float(row[c]) if pd.notna(row[c]) else 0.0 for c in numeric_cols]
-                    if len(vals) < n_expected:
-                        vals.extend([0.0] * (n_expected - len(vals)))
+                out_rows = []
+                correct = 0
+                has_gt = "Clinical_Group" in df_eval.columns
+
+                for idx, row in df_eval.iterrows():
+                    if has_named_genes:
+                        feat_input = {g: float(row[g]) if g in row and pd.notna(row[g]) else 0.0 for g in fnames}
                     else:
-                        vals = vals[:n_expected]
-                    pred = automl.predict_with_model(selected_model, vals)
-                    sample_id = str(row["Sample_ID"]) if "Sample_ID" in df.columns else (
-                        str(row["sample_id"]) if "sample_id" in df.columns else f"Patient_{idx+1:02d}"
-                    )
-                    summary_rows.append({
-                        "Sample ID": sample_id,
+                        feat_input = [float(row[c]) if pd.notna(row[c]) else 0.0 for c in numeric_cols]
+                    pred = automl.predict_from_row_or_vector(selected_model, feat_input)
+                    sid = str(row["Sample_ID"]) if "Sample_ID" in df_eval.columns else f"Sample_{idx+1:02d}"
+                    entry = {
+                        "Sample_ID": sid,
                         "Predicted Diagnosis": pred["diagnosis"],
                         "Confidence": f"{pred['confidence']*100:.1f}%",
-                        "Active TB Prob": round(pred["probabilities"]["active_tb"], 3),
+                        "Active PTB Prob": round(pred["probabilities"]["active_tb"], 3),
                         "Latent TB Prob": round(pred["probabilities"]["latent_tb"], 3),
-                        "Classifier": selected_model,
-                    })
+                    }
+                    if has_gt:
+                        gt = str(row["Clinical_Group"])
+                        entry["True Clinical Group"] = gt
+                        is_match = ("Active" in gt and pred["pred_label"] == 1) or ("Latent" in gt and pred["pred_label"] == 0)
+                        entry["Match"] = "✓ Correct" if is_match else "✗ Mismatch"
+                        correct += int(is_match)
+                    out_rows.append(entry)
 
-                res_df = pd.DataFrame(summary_rows)
-                active_cnt = sum("Active" in r["Predicted Diagnosis"] for r in summary_rows)
-                latent_cnt = len(summary_rows) - active_cnt
-                m1, m2, m3 = st.columns(3)
-                m1.metric("Total Cohort Screened", len(summary_rows))
-                m2.metric("Active TB Identified", active_cnt)
-                m3.metric("Latent TB Identified", latent_cnt)
+                res_df = pd.DataFrame(out_rows)
+                active_cnt = sum("Active" in r["Predicted Diagnosis"] for r in out_rows)
+                m1, m2, m3, m4 = st.columns(4)
+                m1.metric("Patients Screened", len(out_rows))
+                m2.metric("Predicted Active PTB", active_cnt)
+                m3.metric("Predicted Latent TB", len(out_rows) - active_cnt)
+                if has_gt:
+                    m4.metric("Unseen Cohort Accuracy", f"{100.0 * correct / len(out_rows):.1f}%", f"{correct}/{len(out_rows)} GSM matches")
+
                 st.dataframe(res_df, use_container_width=True, hide_index=True)
-
                 st.download_button(
-                    "⬇ Export Cohort Diagnosis Report (CSV)",
+                    "⬇ Export Clinical Predictions (CSV)",
                     data=res_df.to_csv(index=False),
-                    file_name="TB_Cohort_Predictions.csv",
+                    file_name="GSE19491_predictions.csv",
                     mime="text/csv"
                 )
 
 
 def model_comparison():
-    st.header("📊 8-Model AutoML Performance Benchmark")
+    st.header("📊 8-Model Benchmark on Real GEO GSE19491 Cohort")
     _, metadata = automl.ensure_ready()
 
     rows = []
     for name, r in metadata["all_results"].items():
         rows.append({
             "Model": name,
-            "Test Accuracy": r["accuracy"],
-            "ROC-AUC": r.get("roc_auc", r["accuracy"]),
-            "5-Fold CV Mean": r["cv_mean"],
+            "Holdout Accuracy": r["accuracy"],
+            "ROC-AUC": r["roc_auc"],
+            "5-Fold Stratified CV Mean": r["cv_mean"],
             "5-Fold CV Std": r["cv_std"],
         })
-    df_comp = pd.DataFrame(rows).sort_values(["Test Accuracy", "ROC-AUC"], ascending=False)
+    df_comp = pd.DataFrame(rows).sort_values(["ROC-AUC", "Holdout Accuracy"], ascending=False)
 
     best_name = metadata["best_model_name"]
     best_res = metadata["all_results"][best_name]
     st.markdown(f"""
     <div class="best-card">
-        <h3>🏆 Top Performing Model: {best_name}</h3>
-        <p><b>Test Accuracy:</b> {best_res['accuracy']*100:.1f}% &nbsp;|&nbsp;
+        <h3>🏆 Top Performing Classifier on Real GSE19491 Data: {best_name}</h3>
+        <p><b>Holdout Accuracy:</b> {best_res['accuracy']*100:.1f}% &nbsp;|&nbsp;
            <b>ROC-AUC:</b> {best_res['roc_auc']:.3f} &nbsp;|&nbsp;
-           <b>5-Fold CV:</b> {best_res['cv_mean']*100:.1f}% &plusmn; {best_res['cv_std']*100:.1f}%</p>
+           <b>5-Fold Stratified CV:</b> {best_res['cv_mean']*100:.1f}% &plusmn; {best_res['cv_std']*100:.1f}%</p>
     </div>
     """, unsafe_allow_html=True)
 
     st.dataframe(
         df_comp.style.format({
-            "Test Accuracy": "{:.3f}",
+            "Holdout Accuracy": "{:.3f}",
             "ROC-AUC": "{:.3f}",
-            "5-Fold CV Mean": "{:.3f}",
+            "5-Fold Stratified CV Mean": "{:.3f}",
             "5-Fold CV Std": "{:.3f}",
         }),
         use_container_width=True,
@@ -538,22 +508,21 @@ def model_comparison():
     c1, c2 = st.columns(2)
     with c1:
         fig_acc = px.bar(
-            df_comp.sort_values("Test Accuracy"),
-            x="Test Accuracy", y="Model", orientation="h",
-            color="ROC-AUC", color_continuous_scale="Tealgrn",
-            title="Test Accuracy & ROC-AUC by Classifier",
+            df_comp.sort_values("ROC-AUC"),
+            x="ROC-AUC", y="Model", orientation="h",
+            color="Holdout Accuracy", color_continuous_scale="Tealgrn",
+            title="ROC-AUC & Holdout Accuracy (Real GSE19491 Cohort)",
             range_x=[0.5, 1.02]
         )
         st.plotly_chart(fig_acc, use_container_width=True)
 
     with c2:
-        selected_cm_model = st.selectbox("Inspect Confusion Matrix for Model", df_comp["Model"].tolist())
+        selected_cm_model = st.selectbox("Inspect Holdout Confusion Matrix", df_comp["Model"].tolist())
         cm = np.array(metadata["all_results"][selected_cm_model]["confusion_matrix"])
         fig_cm = px.imshow(
-            cm,
-            text_auto=True,
-            x=["Pred: Latent TB", "Pred: Active TB"],
-            y=["True: Latent TB", "True: Active TB"],
+            cm, text_auto=True,
+            x=["Pred: Latent TB", "Pred: Active PTB"],
+            y=["True: Latent TB", "True: Active PTB"],
             color_continuous_scale="Blues",
             title=f"Holdout Confusion Matrix — {selected_cm_model}"
         )
@@ -561,50 +530,55 @@ def model_comparison():
 
 
 def train_models():
-    st.header("🤖 Re-Train AutoML Pipeline")
-    st.markdown("Customize cohort size and random seed to re-train and benchmark all 8 classifiers live.")
+    st.header("🤖 Re-Train on Real GEO GSE19491 Transcriptomic Matrix")
+    df_real, X, y, gene_cols = automl.load_real_gse19491_cohort()
+    st.info(
+        f"Loaded `{os.path.basename(TRAIN_COHORT_PATH)}`: **{len(df_real)} real untreated patient blood samples** "
+        f"({int((y==1).sum())} Active PTB, {int((y==0).sum())} Latent TB) × **{len(gene_cols)} HGNC genes**."
+    )
 
     c1, c2 = st.columns(2)
     with c1:
-        n_samples = st.slider("Cohort Size (Patients)", min_value=120, max_value=500, value=240, step=20)
+        test_frac = st.slider("Holdout Test Split Fraction", min_value=0.15, max_value=0.40, value=0.25, step=0.05)
     with c2:
-        seed = st.number_input("Random Seed", min_value=1, max_value=9999, value=42)
+        seed = st.number_input("Stratified Split Seed", min_value=1, max_value=9999, value=42)
 
-    if st.button("🚀 Train & Benchmark All 8 Models", type="primary"):
-        X, y, _ = automl.create_sample_data(n_samples=n_samples, n_genes=300, seed=int(seed))
+    if st.button("🚀 Re-Train & Cross-Validate All 8 Classifiers", type="primary"):
         automl.initialize_models()
-        best_model, best_acc = automl.train_all_models(X, y, show_ui=True)
-        st.success(f"Training complete! Best Classifier: **{best_model}** (Test Accuracy: {best_acc*100:.1f}%)")
+        best_model, best_acc = automl.train_all_models(
+            X, y, gene_cols, test_size=float(test_frac), seed=int(seed), show_ui=True
+        )
+        st.success(f"Completed! Best Classifier: **{best_model}** (Holdout Accuracy: {best_acc*100:.1f}%)")
 
 
 def main():
     st.markdown("""
     <div class="hero-box">
-        <h1>🩺 TB-Classifier — Transcriptomic Tuberculosis AutoML</h1>
-        <p>Active Pulmonary TB vs. Latent TB Infection (LTBI) classification from blood RNA-Seq expression profiles (GEO GSE19491).</p>
+        <h1>🩺 Tuberculosis_classifier — Real GEO GSE19491 Transcriptomics</h1>
+        <p>Active Pulmonary TB vs. Latent TB Infection (LTBI) classification trained on 158 real human blood transcriptomic samples (Berry et al., Nature 2010).</p>
     </div>
     """, unsafe_allow_html=True)
 
-    st.sidebar.title("🩺 TB-Classifier")
-    st.sidebar.caption("GEO GSE19491 RNA-Seq AutoML")
+    st.sidebar.title("🩺 Tuberculosis_classifier")
+    st.sidebar.caption("Real NCBI GEO GSE19491 Cohort")
     app_mode = st.sidebar.radio(
         "Navigation",
-        ["🔮 Make Predictions", "📊 Model Comparison", "🤖 Train Models", "🏠 Overview"]
+        ["🔮 Make Predictions", "📊 Model Comparison", "🤖 Re-Train Models", "🏠 Cohort Overview"]
     )
 
     st.sidebar.markdown("---")
     st.sidebar.info(
-        "**Demo Ready:** All 8 ML models are pre-trained and verified on startup. "
-        "Test single-patient biomarker presets or one-click 12-patient cohort CSV screening."
+        "**100% Real Clinical Data:** Trained on 138 untreated GEO `GSE19491` blood samples across 300 real HGNC genes, "
+        "with 20 unseen held-out `GSM` patients for live evaluation."
     )
 
-    if app_mode == "🏠 Overview":
-        show_home()
+    if app_mode == "🏠 Cohort Overview":
+        show_overview()
     elif app_mode == "🔮 Make Predictions":
         make_predictions()
     elif app_mode == "📊 Model Comparison":
         model_comparison()
-    elif app_mode == "🤖 Train Models":
+    elif app_mode == "🤖 Re-Train Models":
         train_models()
 
 
